@@ -1,7 +1,7 @@
 {
   "tool": "local/workbench/tools/audit_integration.mjs",
   "schemaVersion": 1,
-  "generatedAt": "2026-11-27T02:15:11.651Z",
+  "generatedAt": "2026-12-02T14:08:18.235Z",
   "root": "E:\\github\\music-wiki\\.agents\\worktrees\\dsh-d044eeed-4550",
   "summary": {
     "articles": 60,
