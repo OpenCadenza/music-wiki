@@ -1,0 +1,35 @@
+name: Sync OpenViking music-wiki
+
+on:
+  push:
+    branches:
+      - main
+      - scholar-agent-dev
+    paths:
+      - 'content/**'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  notify-openviking:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send signed sync webhook
+        env:
+          OV_SYNC_WEBHOOK_URL: ${{ secrets.OV_SYNC_WEBHOOK_URL }}
+          OV_SYNC_WEBHOOK_SECRET: ${{ secrets.OV_SYNC_WEBHOOK_SECRET }}
+          GITHUB_REPOSITORY_NAME: ${{ github.repository }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_SHA_VALUE: ${{ github.sha }}
+          GITHUB_EVENT_NAME_VALUE: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          body=$(python3 -c 'import json,os; print(json.dumps({"repository":{"full_name":os.environ["GITHUB_REPOSITORY_NAME"]},"ref":os.environ["GITHUB_REF_FULL"],"after":os.environ["GITHUB_SHA_VALUE"],"event":os.environ["GITHUB_EVENT_NAME_VALUE"]},separators=(",",":")))')
+          sig=$(BODY="$body" SECRET="$OV_SYNC_WEBHOOK_SECRET" python3 -c 'import hashlib,hmac,os; print("sha256="+hmac.new(os.environ["SECRET"].encode(),os.environ["BODY"].encode(),hashlib.sha256).hexdigest())')
+          echo "POST $OV_SYNC_WEBHOOK_URL"
+          code=$(curl -sS -o /tmp/resp.txt -w '%{http_code}' -X POST "$OV_SYNC_WEBHOOK_URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $sig" --data "$body")
+          echo "HTTP $code"
+          cat /tmp/resp.txt
+          test "$code" = "202"
