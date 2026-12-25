@@ -73,20 +73,20 @@
 1. 登记下拉框条目：`branches.json` 追加
    `{ "label": "agent开发分支2", "branch": "feature/foo", "slug": "feature-foo" }`。
    `label` 是下拉框显示名，`slug` 是网址段（小写字母、数字、连字符），`branch` 是真实分支名。
-2. 打开推送触发：把分支名加进 `.github/workflows/deploy.yml` 的 `on.push.branches`
-   （不加也能部署，但只能手动 Run workflow）。
-3. 提交并推送 `main`。
+   `branches.json` 同时决定 Pages 部署、`wiki-data/registry.json` 与内容同步；不需要修改 workflow 的分支列表。
+2. 提交并推送 `main`。
 
 **在新分支上改（分支作者）**
 
-4. 同步构建配置：`git checkout main -- .github/workflows/deploy.yml .github/workflows/build-site.yml`。
+3. 同步统一构建配置：`git checkout main -- .github/workflows/deploy.yml .github/workflows/build-site.yml`。
    `push` 事件执行的是**被推分支自己那份 workflow**，不同步就不会按新逻辑运行。
-5. 只改 `content/`；主题、脚本、工具链统一取自 `main`，预览不会和主站跑偏。
-6. 推送分支；部署完成后预览页更新，顶栏下拉框出现新条目。
+4. 只改 `content/`（可选 `provenance/`）；主题、脚本、工具链统一取自 `main`，预览不会和主站跑偏。
+5. 推送分支；部署完成后预览页更新，顶栏下拉框出现新条目。未登记分支推送仍会校验并生成 wiki bundle，
+   但跳过 Pages 部署与同步（详情与 Secrets 变量名见 [docs/branches.md](docs/branches.md)）。
 
 **仓库设置（一次性，维护者）**
 
-7. `github-pages` 环境的部署分支策略默认只放行 `main`，需追加新分支，否则会出现 build 成功、
+6. `github-pages` 环境的部署分支策略默认只放行 `main`，需追加新分支，否则会出现 build 成功、
    deploy 作业 0 步直接失败：
 
    ```bash

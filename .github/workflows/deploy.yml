@@ -2,15 +2,40 @@ name: Build and deploy Music Wiki
 
 on:
   push:
-    # Every branch that should redeploy on push. Development preview branches
-    # must also be listed in branches.json and allowed to deploy to the
-    # github-pages environment (see README).
+    # No hardcoded branch allow-list: any branch that touches the paths below
+    # runs validation and wiki-bundle generation. Registered branches also
+    # publish Pages and sync content; unregistered ones stop after the bundle.
     branches:
-      - main
-      - scholar-agent-dev
+      - '**'
+    paths:
+      - 'content/**'
+      - 'provenance/**'
+      - 'branches.json'
+      - '.vitepress/**'
+      - 'scripts/**'
+      - 'toolchains.json'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch whose content to build and sync (defaults to the selected ref).'
+        required: false
+        type: string
+        default: ''
+      skip_pages:
+        description: 'Build, validate and sync without deploying GitHub Pages.'
+        required: false
+        type: boolean
+        default: false
+      sync_only:
+        description: 'Only validate and build the selected branch bundle, then run sync webhooks.'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,52 +48,101 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # branches.json is the single source of truth for which branches get a site.
-  config:
-    name: Read branches.json
+  # branches.json from main is the single source of truth for which branches
+  # get Pages deployment and content sync. Unregistered branches still build
+  # and validate their wiki bundle without touching the github-pages environment.
+  plan:
+    name: Plan workflow
     runs-on: ubuntu-24.04
     outputs:
-      dev: ${{ steps.read.outputs.dev }}
+      is_registered: ${{ steps.plan.outputs.is_registered }}
+      event_branch: ${{ steps.plan.outputs.event_branch }}
+      event_slug: ${{ steps.plan.outputs.event_slug }}
+      event_label: ${{ steps.plan.outputs.event_label }}
+      event_base_path: ${{ steps.plan.outputs.event_base_path }}
+      dev_matrix: ${{ steps.plan.outputs.dev_matrix }}
+      sync_targets: ${{ steps.plan.outputs.sync_targets }}
+      mode: ${{ steps.plan.outputs.mode }}
+      deploy_pages: ${{ steps.plan.outputs.deploy_pages }}
     steps:
-      - name: Check out repository
+      - name: Check out main branch registry
         uses: actions/checkout@v5
         with:
-          # The branch list is owned by main, whatever ref triggered the run.
           ref: main
-      - name: Collect development branches
-        id: read
-        run: echo "dev=$(node scripts/branch-sites.mjs)" >> "$GITHUB_OUTPUT"
+          fetch-depth: 1
 
+      - name: Plan branch build and deployment
+        id: plan
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+          INPUT_SKIP_PAGES: ${{ inputs.skip_pages }}
+          INPUT_SYNC_ONLY: ${{ inputs.sync_only }}
+        run: node scripts/plan-workflow.mjs
+
+  # Pull requests validate only the proposed snapshot. Full deployments build
+  # main here and every registered development branch in build-branches.
   build-main:
-    name: Build main site
+    name: Build main site and wiki bundle
+    needs: [plan]
+    if: needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full'
     uses: ./.github/workflows/build-site.yml
     with:
-      # Pull requests validate the pulled commit; pushes and manual runs build main.
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || 'main' }}
-      base: /music-wiki/
+      ref: ${{ needs.plan.outputs.mode == 'pr' && github.event.pull_request.head.sha || 'main' }}
+      content_ref: ''
+      branch: ${{ needs.plan.outputs.mode == 'pr' && needs.plan.outputs.event_branch || 'main' }}
+      slug: ${{ needs.plan.outputs.mode == 'pr' && needs.plan.outputs.event_slug || 'main' }}
+      base: ${{ needs.plan.outputs.mode == 'pr' && needs.plan.outputs.event_base_path || '/music-wiki/' }}
       artifact: site-main
+      write_registry: true
+      wiki_only: false
 
-  # One job per development branch: main's pipeline, that branch's content/.
+  # One job per registered development branch: main's pipeline, that branch's content/.
   build-branches:
     name: Build ${{ matrix.branch.label }}
-    needs: config
-    if: github.event_name != 'pull_request' && needs.config.outputs.dev != '[]'
+    needs: [plan]
+    if: needs.plan.outputs.mode == 'full' && needs.plan.outputs.dev_matrix != '[]' && needs.plan.outputs.dev_matrix != ''
     strategy:
       fail-fast: false
       matrix:
-        branch: ${{ fromJSON(needs.config.outputs.dev) }}
+        branch: ${{ fromJSON(needs.plan.outputs.dev_matrix) }}
     uses: ./.github/workflows/build-site.yml
     with:
       ref: main
       content_ref: ${{ matrix.branch.branch }}
+      branch: ${{ matrix.branch.branch }}
+      slug: ${{ matrix.branch.slug }}
       base: /music-wiki/dev/${{ matrix.branch.slug }}/
       artifact: site-dev-${{ matrix.branch.slug }}
+      write_registry: false
+      wiki_only: false
+
+  # Unregistered branches and workflow_dispatch sync_only runs still validate
+  # and produce a wiki bundle, but never request the github-pages environment.
+  build-event:
+    name: Validate and bundle ${{ needs.plan.outputs.event_slug }}
+    needs: [plan]
+    if: needs.plan.outputs.mode == 'event'
+    uses: ./.github/workflows/build-site.yml
+    with:
+      ref: main
+      content_ref: ${{ needs.plan.outputs.event_branch != 'main' && needs.plan.outputs.event_branch || '' }}
+      branch: ${{ needs.plan.outputs.event_branch }}
+      slug: ${{ needs.plan.outputs.event_slug }}
+      base: ${{ needs.plan.outputs.event_base_path }}
+      artifact: site-event-${{ needs.plan.outputs.event_slug }}
+      write_registry: false
+      wiki_only: true
 
   deploy:
     name: Publish GitHub Pages
-    # A broken development branch must never block the public site.
-    if: always() && github.event_name != 'pull_request' && needs.build-main.result == 'success'
-    needs: [config, build-main, build-branches]
+    # A broken development branch must never block the public site. Deploy only
+    # runs for registered branches and never for pull requests, sync_only,
+    # skip_pages, or unregistered branches.
+    if: always() && needs.plan.outputs.deploy_pages == 'true' && needs.build-main.result == 'success'
+    needs: [plan, build-main, build-branches]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -103,6 +177,8 @@ jobs:
             target="dist/dev/${slug}"
             mkdir -p "$target"
             cp -a "$dir"/. "$target"/
+            # Branch bundles are published once at /wiki-data/<slug>.json.
+            rm -rf "$target/wiki-data"
             test -f "$target/index.html"
             echo "dev preview: ${PROD_BASE}dev/${slug}/" >> "$GITHUB_STEP_SUMMARY"
           done
@@ -112,6 +188,33 @@ jobs:
         run: |
           echo "::warning::no site-dev-* artifacts were produced; publishing the main site only"
           echo "dev previews skipped" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download wiki registry
+        uses: actions/download-artifact@v4
+        with:
+          name: wiki-registry
+          path: dist/wiki-data
+
+      - name: Download wiki branch bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wiki-bundle-*
+          path: dist/wiki-data
+          merge-multiple: true
+
+      - name: Verify wiki data
+        run: |
+          set -euo pipefail
+          test -f dist/wiki-data/registry.json
+          test -f dist/wiki-data/main.json
+          {
+            echo "### Published wiki bundles"
+            echo ""
+            for file in dist/wiki-data/*.json; do
+              [ -f "$file" ] || continue
+              echo "- \`$file\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
@@ -124,3 +227,146 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  sync-openviking:
+    name: Sync OpenViking
+    needs: [plan, build-main, build-branches, build-event]
+    if: always() && needs.plan.outputs.sync_targets != '[]' && needs.plan.outputs.sync_targets != '' && (needs.build-main.result == 'success' || needs.build-branches.result == 'success' || needs.build-event.result == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download wiki bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wiki-bundle-${{ needs.plan.outputs.event_slug }}
+          path: bundle
+
+      - name: Send signed OpenViking sync webhook
+        env:
+          OV_SYNC_WEBHOOK_URL: ${{ secrets.OV_SYNC_WEBHOOK_URL }}
+          OV_SYNC_WEBHOOK_SECRET: ${{ secrets.OV_SYNC_WEBHOOK_SECRET }}
+          EVENT_BRANCH: ${{ needs.plan.outputs.event_branch }}
+          EVENT_SLUG: ${{ needs.plan.outputs.event_slug }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OV_SYNC_WEBHOOK_URL:-}" ] || [ -z "${OV_SYNC_WEBHOOK_SECRET:-}" ]; then
+            echo "::warning::OpenViking sync skipped: OV_SYNC_WEBHOOK_URL or OV_SYNC_WEBHOOK_SECRET is not configured"
+            echo "OpenViking sync skipped: repository secrets \`OV_SYNC_WEBHOOK_URL\` / \`OV_SYNC_WEBHOOK_SECRET\` are not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          bundle_path="bundle/${EVENT_SLUG}.json"
+          test -f "$bundle_path"
+          commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["commit"])' "$bundle_path")
+          body=$(REPOSITORY="$REPOSITORY" EVENT_BRANCH="$EVENT_BRANCH" COMMIT="$commit" EVENT_NAME="$EVENT_NAME" python3 -c 'import json,os; print(json.dumps({"repository":{"full_name":os.environ["REPOSITORY"]},"ref":"refs/heads/"+os.environ["EVENT_BRANCH"],"after":os.environ["COMMIT"],"event":os.environ["EVENT_NAME"]},separators=(",",":")))')
+          sig=$(BODY="$body" SECRET="$OV_SYNC_WEBHOOK_SECRET" python3 -c 'import hashlib,hmac,os; print("sha256="+hmac.new(os.environ["SECRET"].encode("utf-8"),os.environ["BODY"].encode("utf-8"),hashlib.sha256).hexdigest())')
+          max_attempts=4
+          attempt=1
+          last_code="000"
+          while [ "$attempt" -le "$max_attempts" ]; do
+            set +e
+            last_code=$(curl -sS --max-time 30 -o /tmp/ov-response.json -w '%{http_code}' -X POST "$OV_SYNC_WEBHOOK_URL" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: $sig" --data-binary "$body")
+            curl_status=$?
+            set -e
+            if [ "$curl_status" -ne 0 ]; then last_code="000"; fi
+            echo "OpenViking sync attempt $attempt/$max_attempts: HTTP $last_code"
+            if [ "$curl_status" -eq 0 ] && [ "$last_code" = "202" ]; then
+              cat /tmp/ov-response.json 2>/dev/null || true
+              echo "OpenViking sync accepted (HTTP 202) for \`${EVENT_BRANCH}\` @ \`${commit}\`." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            cat /tmp/ov-response.json 2>/dev/null || true
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              sleep $((2 ** attempt))
+            fi
+            attempt=$((attempt + 1))
+          done
+          echo "OpenViking sync failed after $max_attempts attempts (last HTTP $last_code) for \`${EVENT_BRANCH}\` @ \`${commit}\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::OpenViking sync failed after $max_attempts attempts (last HTTP $last_code)"
+          exit 1
+
+  sync-iscore:
+    name: Sync I-score wiki content
+    needs: [plan, build-main, build-branches, build-event]
+    if: always() && needs.plan.outputs.sync_targets != '[]' && needs.plan.outputs.sync_targets != '' && (needs.build-main.result == 'success' || needs.build-branches.result == 'success' || needs.build-event.result == 'success')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download wiki bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wiki-bundle-${{ needs.plan.outputs.event_slug }}
+          path: bundle
+
+      - name: Send signed I-score sync webhook
+        env:
+          ISCORE_WIKI_SYNC_URL: ${{ secrets.ISCORE_WIKI_SYNC_URL }}
+          ISCORE_WIKI_SYNC_SECRET: ${{ secrets.ISCORE_WIKI_SYNC_SECRET }}
+          EVENT_BRANCH: ${{ needs.plan.outputs.event_branch }}
+          EVENT_SLUG: ${{ needs.plan.outputs.event_slug }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ISCORE_WIKI_SYNC_URL:-}" ] || [ -z "${ISCORE_WIKI_SYNC_SECRET:-}" ]; then
+            echo "::warning::I-score sync skipped: ISCORE_WIKI_SYNC_URL or ISCORE_WIKI_SYNC_SECRET is not configured"
+            echo "I-score sync skipped: repository secrets \`ISCORE_WIKI_SYNC_URL\` / \`ISCORE_WIKI_SYNC_SECRET\` are not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          bundle_path="bundle/${EVENT_SLUG}.json"
+          test -f "$bundle_path"
+          delivery_id="github-${RUN_ID}-${RUN_ATTEMPT}"
+          payload_path="$(mktemp)"
+          DELIVERY_ID="$delivery_id" python3 - "$bundle_path" "$payload_path" <<'PY'
+          import base64
+          import gzip
+          import json
+          import os
+          import sys
+
+          bundle_path, payload_path = sys.argv[1], sys.argv[2]
+          raw = open(bundle_path, "rb").read()
+          bundle = json.loads(raw)
+          payload = {
+              "repository": bundle["repository"],
+              "ref": "refs/heads/" + bundle["branch"],
+              "branch": bundle["branch"],
+              "slug": bundle["slug"],
+              "commit": bundle["commit"],
+              "contentHash": bundle["contentHash"],
+              "event": os.environ["EVENT_NAME"],
+              "deliveryId": os.environ["DELIVERY_ID"],
+              "bundleGzipBase64": base64.b64encode(gzip.compress(raw, mtime=0)).decode("ascii"),
+          }
+          with open(payload_path, "w", encoding="utf-8") as handle:
+              json.dump(payload, handle, separators=(",", ":"), ensure_ascii=True)
+          PY
+          sig=$(BODY_FILE="$payload_path" SECRET="$ISCORE_WIKI_SYNC_SECRET" python3 -c 'import hashlib,hmac,os; data=open(os.environ["BODY_FILE"],"rb").read(); print("sha256="+hmac.new(os.environ["SECRET"].encode("utf-8"),data,hashlib.sha256).hexdigest())')
+          max_attempts=4
+          attempt=1
+          last_code="000"
+          while [ "$attempt" -le "$max_attempts" ]; do
+            set +e
+            last_code=$(curl -sS --max-time 60 -o /tmp/iscore-response.json -w '%{http_code}' -X POST "$ISCORE_WIKI_SYNC_URL" \
+              -H 'Content-Type: application/json' \
+              -H "X-Iscore-Wiki-Signature-256: $sig" \
+              -H "X-Iscore-Wiki-Delivery: $delivery_id" \
+              --data-binary "@$payload_path")
+            curl_status=$?
+            set -e
+            if [ "$curl_status" -ne 0 ]; then last_code="000"; fi
+            echo "I-score sync attempt $attempt/$max_attempts: HTTP $last_code"
+            if [ "$curl_status" -eq 0 ] && { [ "$last_code" = "200" ] || [ "$last_code" = "202" ]; }; then
+              cat /tmp/iscore-response.json 2>/dev/null || true
+              echo "I-score sync accepted (HTTP $last_code) for \`${EVENT_BRANCH}\` @ \`$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["commit"])' "$bundle_path")\` (delivery \`${delivery_id}\`)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            cat /tmp/iscore-response.json 2>/dev/null || true
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              sleep $((2 ** attempt))
+            fi
+            attempt=$((attempt + 1))
+          done
+          echo "I-score sync failed after $max_attempts attempts (last HTTP $last_code) for \`${EVENT_BRANCH}\` (delivery \`${delivery_id}\`)." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::I-score sync failed after $max_attempts attempts (last HTTP $last_code)"
+          exit 1

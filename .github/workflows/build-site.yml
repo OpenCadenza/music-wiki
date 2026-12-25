@@ -1,7 +1,9 @@
 name: Build Music Wiki site
 
 # Reusable build: the main site and the development preview share this workflow
-# so both are validated and compiled by exactly the same pipeline.
+# so both are validated and compiled by exactly the same pipeline. Every run
+# also writes a wiki bundle for I-score and uploads it as wiki-bundle-<slug>,
+# even when the compiled site itself comes from the site-dist cache.
 on:
   workflow_call:
     inputs:
@@ -15,6 +17,14 @@ on:
         required: false
         type: string
         default: ''
+      branch:
+        description: 'Music Wiki branch name recorded in the wiki bundle.'
+        required: true
+        type: string
+      slug:
+        description: 'Branch slug used for the wiki bundle and artifact name.'
+        required: true
+        type: string
       base:
         description: 'VitePress base path, for example /music-wiki/.'
         required: true
@@ -23,6 +33,16 @@ on:
         description: 'Name of the uploaded site artifact.'
         required: true
         type: string
+      write_registry:
+        description: 'Also generate and upload dist/wiki-data/registry.json.'
+        required: false
+        type: boolean
+        default: false
+      wiki_only:
+        description: 'Validate content and build the wiki bundle without compiling VitePress.'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,19 +68,27 @@ jobs:
           path: content-source
           fetch-depth: 1
 
-      - name: Use content from the requested branch
-        if: inputs.content_ref != ''
+      - name: Select content source and resolve commit
+        id: content
+        env:
+          CONTENT_REF: ${{ inputs.content_ref }}
         run: |
           set -euo pipefail
-          test -d content-source/content
-          rm -rf content
-          cp -a content-source/content content
-          if [ -d content-source/provenance ]; then
-            rm -rf provenance
-            cp -a content-source/provenance provenance
+          if [ -n "$CONTENT_REF" ]; then
+            test -d content-source/content
+            commit=$(git -C content-source rev-parse HEAD)
+            rm -rf content
+            cp -a content-source/content content
+            if [ -d content-source/provenance ]; then
+              rm -rf provenance
+              cp -a content-source/provenance provenance
+            fi
+            rm -rf content-source
+            echo "content from \`$CONTENT_REF\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            commit=$(git rev-parse HEAD)
           fi
-          rm -rf content-source
-          echo "content from \`${{ inputs.content_ref }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -80,9 +108,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pnpm
-          key: pnpm-metadata-v1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: pnpm-meta-v1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
-            pnpm-metadata-v1-${{ runner.os }}-
+            pnpm-meta-v1-${{ runner.os }}-
 
       - name: Restore toolchain cache
         uses: actions/cache@v4
@@ -93,15 +121,19 @@ jobs:
             toolchain-v3-${{ runner.os }}-
 
       # Reuse the finished site when nothing that feeds it changed, so a branch
-      # that did not change is not rebuilt on every deployment.
+      # that did not change is not rebuilt on every deployment. The notation
+      # manifest is stored next to dist so the wiki bundle can always be
+      # regenerated for the current commit, even on a cache hit.
       - name: Restore built site cache
         id: site-cache
         uses: actions/cache@v4
         with:
-          path: dist
-          key: site-dist-v1-${{ inputs.artifact }}-${{ runner.os }}-${{ hashFiles('content/**', '.vitepress/**', 'scripts/**', 'branches.json', 'toolchains.json', 'package.json', 'pnpm-lock.yaml', '.github/workflows/build-site.yml') }}
+          path: |
+            dist
+            public/notation/manifest.json
+          key: site-dist-v2-${{ inputs.artifact }}-${{ runner.os }}-${{ hashFiles('content/**', '.vitepress/**', 'scripts/**', 'branches.json', 'toolchains.json', 'package.json', 'pnpm-lock.yaml', '.github/workflows/build-site.yml') }}
           restore-keys: |
-            site-dist-v1-${{ inputs.artifact }}-${{ runner.os }}-
+            site-dist-v2-${{ inputs.artifact }}-${{ runner.os }}-
 
       - name: Restore notation cache
         if: steps.site-cache.outputs.cache-hit != 'true'
@@ -222,14 +254,14 @@ jobs:
         run: pnpm validate:notation
 
       - name: Build VitePress
-        if: steps.site-cache.outputs.cache-hit != 'true'
+        if: steps.site-cache.outputs.cache-hit != 'true' && inputs.wiki_only != true
         env:
           MUSIC_WIKI_BASE: ${{ inputs.base }}
           MUSIC_WIKI_CONTENT_REF: ${{ inputs.content_ref || 'main' }}
         run: pnpm build:site
 
       - name: Smoke-test built site
-        if: steps.site-cache.outputs.cache-hit != 'true'
+        if: steps.site-cache.outputs.cache-hit != 'true' && inputs.wiki_only != true
         env:
           MUSIC_WIKI_BASE: ${{ inputs.base }}
           MUSIC_WIKI_CONTENT_REF: ${{ inputs.content_ref || 'main' }}
@@ -240,7 +272,61 @@ jobs:
         if: steps.site-cache.outputs.cache-hit == 'true'
         run: echo "reused cached site for ${{ inputs.artifact }} (no content or configuration change)" >> "$GITHUB_STEP_SUMMARY"
 
+      # Runs on every call, including site cache hits, so the bundle always
+      # carries the current commit, label, registry and upload artifact.
+      - name: Generate wiki bundle
+        env:
+          WIKI_REPOSITORY: ${{ github.repository }}
+          WIKI_BRANCH: ${{ inputs.branch }}
+          WIKI_SLUG: ${{ inputs.slug }}
+          WIKI_COMMIT: ${{ steps.content.outputs.commit }}
+          WIKI_BASE_PATH: ${{ inputs.base }}
+          WRITE_REGISTRY: ${{ inputs.write_registry }}
+        run: |
+          set -euo pipefail
+          manifest="public/notation/manifest.json"
+          if [ ! -f "$manifest" ]; then
+            manifest="dist/notation/manifest.json"
+          fi
+          test -f "$manifest"
+          args=(
+            --repository "$WIKI_REPOSITORY"
+            --branch "$WIKI_BRANCH"
+            --slug "$WIKI_SLUG"
+            --commit "$WIKI_COMMIT"
+            --base-path "$WIKI_BASE_PATH"
+            --notation-manifest "$manifest"
+            --out-file "dist/wiki-data/${WIKI_SLUG}.json"
+          )
+          if [ "$WRITE_REGISTRY" = "true" ]; then
+            args+=(--registry-out-file "dist/wiki-data/registry.json")
+          fi
+          node scripts/build-wiki-bundle.mjs "${args[@]}"
+          {
+            echo "### Wiki bundle"
+            echo ""
+            echo "- Branch: \`$WIKI_BRANCH\` (\`$WIKI_SLUG\`)"
+            echo "- Commit: \`$WIKI_COMMIT\`"
+            echo "- Output: \`dist/wiki-data/${WIKI_SLUG}.json\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload wiki bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiki-bundle-${{ inputs.slug }}
+          path: dist/wiki-data/${{ inputs.slug }}.json
+          retention-days: 2
+
+      - name: Upload wiki registry artifact
+        if: inputs.write_registry == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiki-registry
+          path: dist/wiki-data/registry.json
+          retention-days: 2
+
       - name: Upload site artifact
+        if: inputs.wiki_only != true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact }}
