@@ -64,22 +64,34 @@ jobs:
       sync_targets: ${{ steps.plan.outputs.sync_targets }}
       mode: ${{ steps.plan.outputs.mode }}
       deploy_pages: ${{ steps.plan.outputs.deploy_pages }}
+      event_site_ref: ${{ steps.plan.outputs.event_site_ref }}
+      event_content_ref: ${{ steps.plan.outputs.event_content_ref }}
     steps:
+      - name: Check out workflow source
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
       - name: Check out main branch registry
         uses: actions/checkout@v5
         with:
           ref: main
+          path: main-registry
           fetch-depth: 1
 
       - name: Plan branch build and deployment
         id: plan
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_HEAD_REF: ${{ github.head_ref }}
           INPUT_BRANCH: ${{ inputs.branch }}
           INPUT_SKIP_PAGES: ${{ inputs.skip_pages }}
           INPUT_SYNC_ONLY: ${{ inputs.sync_only }}
+          BRANCHES_JSON: ${{ github.workspace }}/main-registry/branches.json
+          MAIN_REGISTRY_DIR: ${{ github.workspace }}/main-registry
         run: node scripts/plan-workflow.mjs
 
   # Pull requests validate only the proposed snapshot. Full deployments build
@@ -127,8 +139,8 @@ jobs:
     if: needs.plan.outputs.mode == 'event'
     uses: ./.github/workflows/build-site.yml
     with:
-      ref: main
-      content_ref: ${{ needs.plan.outputs.event_branch != 'main' && needs.plan.outputs.event_branch || '' }}
+      ref: ${{ needs.plan.outputs.event_site_ref }}
+      content_ref: ${{ needs.plan.outputs.event_content_ref }}
       branch: ${{ needs.plan.outputs.event_branch }}
       slug: ${{ needs.plan.outputs.event_slug }}
       base: ${{ needs.plan.outputs.event_base_path }}

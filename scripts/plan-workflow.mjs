@@ -2,11 +2,14 @@
 // deploys and synchronizes. Writes GitHub Actions outputs and a readable step
 // summary so unregistered branches and pull requests are explicit, never red
 // because of the github-pages environment branch policy.
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const root = process.cwd()
-const entries = JSON.parse(readFileSync(resolve(root, 'branches.json'), 'utf8'))
+const registryRoot = process.env.MAIN_REGISTRY_DIR || root
+const branchesFile = process.env.BRANCHES_JSON || resolve(registryRoot, 'branches.json')
+const entries = JSON.parse(readFileSync(branchesFile, 'utf8'))
+const mainReady = existsSync(resolve(registryRoot, 'scripts', 'build-wiki-bundle.mjs'))
 
 if (!Array.isArray(entries) || entries.length === 0) {
   throw new Error('branches.json must be a non-empty array')
@@ -89,6 +92,20 @@ const syncTargets =
   eventName !== 'pull_request' && isRegistered
     ? [{ branch: eventBranch, slug: eventSlug, label: eventLabel }]
     : []
+// Before the unified scripts land on main (for example while this PR itself
+// runs), the event-only build uses the workflow ref's own code. Once main has
+// scripts/build-wiki-bundle.mjs, development branches keep using main's code
+// plus their own content.
+const selectedRef = process.env.GITHUB_REF || process.env.GITHUB_SHA || ''
+const selectedRefName = process.env.GITHUB_REF_NAME || ''
+const eventSiteRef = mainReady ? 'main' : selectedRef
+const eventContentRef = mainReady
+  ? eventBranch === 'main'
+    ? ''
+    : eventBranch
+  : eventBranch !== selectedRefName
+    ? eventBranch
+    : ''
 
 const summary = []
 summary.push('## Music Wiki workflow plan')
@@ -97,6 +114,9 @@ summary.push(`- Event: \`${eventName}\``)
 summary.push(`- Branch: \`${eventBranch}\``)
 summary.push(`- Registered in \`branches.json\`: ${isRegistered ? 'yes' : 'no'}`)
 summary.push(`- Mode: \`${mode}\``)
+if (!mainReady) {
+  summary.push('- `main` does not yet contain `scripts/build-wiki-bundle.mjs`; event builds bootstrap from the workflow ref code.')
+}
 if (mode === 'pr') {
   summary.push('- Pull request validation: build and validate only; Pages deployment and content sync are skipped.')
 }
@@ -124,7 +144,9 @@ const outputs = {
   dev_matrix: JSON.stringify(dev),
   sync_targets: JSON.stringify(syncTargets),
   mode,
-  deploy_pages: String(deployPages)
+  deploy_pages: String(deployPages),
+  event_site_ref: eventSiteRef,
+  event_content_ref: eventContentRef
 }
 
 if (process.env.GITHUB_OUTPUT) {
